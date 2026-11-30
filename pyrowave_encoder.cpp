@@ -7,6 +7,7 @@
 #include "image.hpp"
 #include "math.hpp"
 #include "pyrowave_common.hpp"
+#include "shaders/measure_blocks.inc"
 #include <algorithm>
 #include <cmath>
 
@@ -75,15 +76,19 @@ struct Encoder::Impl final : public WaveletBuffers
 {
 	BufferHandle bucket_buffer, meta_buffer, block_stat_buffer, payload_data, quant_buffer;
 
-	bool encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+	bool encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers, CommandBuffer *detail);
 	bool encode_pre_transformed(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
-	bool encode_quant_and_coding(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+	bool encode_quant_and_coding(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale,
+	                             CommandBuffer *detail = nullptr);
 
 	bool dwt(CommandBuffer &cmd, const ViewBuffers &views);
 	bool quant(CommandBuffer &cmd, float quant_scale);
 	bool analyze_rdo(CommandBuffer &cmd);
 	bool resolve_rdo(CommandBuffer &cmd, size_t target_payload_size);
-	bool block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale);
+	enum class Packing { All, PrefixAndLayout, Detail };
+	bool block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale, Packing phase);
+	BitstreamSequenceHeader sequence_header(uint32_t sequence, size_t blocks) const;
+	Program *measure_blocks = nullptr;
 
 	float get_noise_power_normalized_quant_resolution(int level, int component, int band) const;
 	float get_quant_resolution(int level, int component, int band) const;
@@ -257,8 +262,16 @@ void Encoder::Impl::init_block_meta()
 	device->set_name(*bucket_buffer, "bucket-buffer");
 }
 
-bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale, Packing phase)
 {
+	if (phase == Packing::PrefixAndLayout && !measure_blocks)
+	{
+		const auto &layout = shaders.block_packing->get_shader(ShaderStage::Compute)->get_layout();
+		measure_blocks = device->request_program(measure_blocks_spirv, sizeof(measure_blocks_spirv), &layout);
+		if (!measure_blocks)
+			return false;
+	}
+
 	cmd.begin_region("DWT block packing");
 	auto start_packing = cmd.write_timestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	cmd.set_program(shaders.block_packing);
@@ -281,6 +294,12 @@ bool Encoder::Impl::block_packing(CommandBuffer &cmd, const BitstreamBuffers &bu
 
 	for (int level = 0; level < DecompositionLevels; level++)
 	{
+		// The last two decomposition levels occupy a contiguous range of native block indices.
+		const bool prefix = level >= DecompositionLevels - 2;
+		if (phase == Packing::Detail && prefix)
+			continue;
+		if (phase == Packing::PrefixAndLayout)
+			cmd.set_program(prefix ? shaders.block_packing : measure_blocks);
 		auto level_width = wavelet_img_high_res->get_width(level);
 		auto level_height = wavelet_img_high_res->get_height(level);
 
@@ -1136,6 +1155,27 @@ bool Encoder::Impl::validate_bitstream(
 	return true;
 }
 
+BitstreamSequenceHeader Encoder::Impl::sequence_header(uint32_t sequence, size_t blocks) const
+{
+	BitstreamSequenceHeader header = {};
+	header.width_minus_1 = width - 1;
+	header.height_minus_1 = height - 1;
+	header.sequence = sequence;
+	header.extended = 1;
+	header.code = color_metadata.transfer_function == TRANSFER_FUNCTION_HLG
+		? BITSTREAM_EXTENDED_CODE_COLOR_METADATA
+		: BITSTREAM_EXTENDED_CODE_START_OF_FRAME;
+	header.total_blocks = blocks;
+	header.chroma_resolution = chroma == ChromaSubsampling::Chroma444 ? CHROMA_RESOLUTION_444 : CHROMA_RESOLUTION_420;
+	header.color_primaries = color_metadata.color_primaries;
+	header.transfer_function = color_metadata.transfer_function == TRANSFER_FUNCTION_PQ ? 1 : 0;
+	header.ycbcr_transform = color_metadata.ycbcr_transform;
+	header.ycbcr_range = color_metadata.ycbcr_range;
+	header.chroma_siting = color_metadata.chroma_siting;
+
+	return header;
+}
+
 size_t Encoder::Impl::packetize(Packet *packets, size_t packet_boundary, size_t padding_size,
                                 void *output_bitstream_, size_t size,
                                 const void *mapped_meta,
@@ -1155,21 +1195,8 @@ size_t Encoder::Impl::packetize(Packet *packets, size_t packet_boundary, size_t 
 		if (meta[i].num_words != 0)
 			num_non_zero_blocks++;
 
-	BitstreamSequenceHeader header = {};
-	header.width_minus_1 = width - 1;
-	header.height_minus_1 = height - 1;
-	header.sequence = reinterpret_cast<const BitstreamHeader *>(input_bitstream + meta[0].offset_u32)->sequence;
-	header.extended = 1;
-	header.code = color_metadata.transfer_function == TRANSFER_FUNCTION_HLG
-		? BITSTREAM_EXTENDED_CODE_COLOR_METADATA
-		: BITSTREAM_EXTENDED_CODE_START_OF_FRAME;
-	header.total_blocks = num_non_zero_blocks;
-	header.chroma_resolution = chroma == ChromaSubsampling::Chroma444 ? CHROMA_RESOLUTION_444 : CHROMA_RESOLUTION_420;
-	header.color_primaries = color_metadata.color_primaries;
-	header.transfer_function = color_metadata.transfer_function == TRANSFER_FUNCTION_PQ ? 1 : 0;
-	header.ycbcr_transform = color_metadata.ycbcr_transform;
-	header.ycbcr_range = color_metadata.ycbcr_range;
-	header.chroma_siting = color_metadata.chroma_siting;
+	auto header = sequence_header(reinterpret_cast<const BitstreamHeader *>(input_bitstream + meta[0].offset_u32)->sequence,
+	                              num_non_zero_blocks);
 
 	assert(sizeof(header) <= size);
 	memcpy(output_bitstream, &header, sizeof(header));
@@ -1214,7 +1241,7 @@ size_t Encoder::Impl::packetize(Packet *packets, size_t packet_boundary, size_t 
 }
 
 bool Encoder::Impl::encode_quant_and_coding(
-		Vulkan::CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale)
+		Vulkan::CommandBuffer &cmd, const BitstreamBuffers &buffers, float quant_scale, CommandBuffer *detail)
 {
 	update_low_rate_detail_profile(buffers.target_size);
 	cmd.enable_subgroup_size_control(true);
@@ -1228,8 +1255,18 @@ bool Encoder::Impl::encode_quant_and_coding(
 	if (!resolve_rdo(cmd, buffers.target_size))
 		return false;
 
-	if (!block_packing(cmd, buffers, quant_scale))
+	if (!block_packing(cmd, buffers, quant_scale, detail ? Packing::PrefixAndLayout : Packing::All))
 		return false;
+	if (detail)
+	{
+		// The first submission copies the layout to the host and advances the payload allocator.
+		detail->barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+		                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+		detail->enable_subgroup_size_control(true);
+		if (!block_packing(*detail, buffers, quant_scale, Packing::Detail))
+			return false;
+		detail->enable_subgroup_size_control(false);
+	}
 
 	cmd.enable_subgroup_size_control(false);
 	return true;
@@ -1250,7 +1287,7 @@ bool Encoder::Impl::encode_pre_transformed(
 	return encode_quant_and_coding(cmd, buffers, quant_scale);
 }
 
-bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers)
+bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers, CommandBuffer *detail)
 {
 	sequence_count = (sequence_count + 1) & SequenceCountMask;
 
@@ -1279,7 +1316,7 @@ bool Encoder::Impl::encode(CommandBuffer &cmd, const ViewBuffers &views, const B
 	            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 	            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-	return encode_quant_and_coding(cmd, buffers, -1.0f);
+	return encode_quant_and_coding(cmd, buffers, -1.0f, detail);
 }
 
 Encoder::Encoder()
@@ -1320,9 +1357,19 @@ bool Encoder::init(Device *device, int width_, int height_, ChromaSubsampling ch
 	return impl->init(device, width_, height_, chroma_, false);
 }
 
-bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers)
+bool Encoder::encode(CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers, CommandBuffer *detail)
 {
-	return impl->encode(cmd, views, buffers);
+	return impl->encode(cmd, views, buffers, detail);
+}
+
+size_t Encoder::prefix_blocks() const
+{
+	return impl->get_num_active_blocks(3);
+}
+
+BitstreamSequenceHeader Encoder::current_sequence_header() const
+{
+	return impl->sequence_header(impl->sequence_count, 0);
 }
 
 const Vulkan::ImageView &Encoder::get_wavelet_band(int component, int level)

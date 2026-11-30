@@ -38,7 +38,13 @@ public:
 
 	bool init(Vulkan::Device *device, int width, int height, ChromaSubsampling chroma);
 	void set_color_metadata(const BitstreamColorMetadata &metadata);
-	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers);
+	// With detail set, cmd produces the layout and low-frequency prefix. Submit cmd
+	// then detail on the same queue before recording the next frame on this encoder.
+	// The CPU can read the prefix while the queued detail work is in flight.
+	bool encode(Vulkan::CommandBuffer &cmd, const ViewBuffers &views, const BitstreamBuffers &buffers,
+	            Vulkan::CommandBuffer *detail = nullptr);
+	size_t prefix_blocks() const;
+	BitstreamSequenceHeader current_sequence_header() const;
 
 	// Debug hackery
 	const Vulkan::ImageView &get_wavelet_band(int component, int level);

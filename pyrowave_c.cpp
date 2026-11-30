@@ -7,6 +7,7 @@
 #include "image.hpp"
 #include "buffer.hpp"
 #include "pyrowave.h"
+#include "pyrowave_progressive.h"
 #include "pyrowave_decoder.hpp"
 #include "pyrowave_bitstream_header.hpp"
 #include "pyrowave_encoder.hpp"
@@ -911,6 +912,11 @@ struct pyrowave_encoder_opaque
 	struct
 	{
 		Fence queued_fence;
+		Fence prefix_fence;
+		BufferHandle prefix_meta, prefix_payload;
+		BitstreamSequenceHeader progressive_header = {};
+		size_t detail_bytes = 0;
+		bool prefix_read = false;
 		BufferHandle queued_meta;
 		BufferHandle queued_meta_gpu;
 		BufferHandle queued_bitstream;
@@ -1089,7 +1095,7 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
                                   const pyrowave_gpu_sync_operation *acquire,
                                   const pyrowave_gpu_sync_operation *release,
                                   const ViewBuffers &views,
-                                  const pyrowave_rate_control *rate_control)
+                                  const pyrowave_rate_control *rate_control, bool progressive = false)
 {
 	auto *device = encoder->device;
 
@@ -1097,6 +1103,8 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
 
 	auto &context = encoder->contexts[encoder->context];
+	context.prefix_fence.reset();
+	context.prefix_read = false;
 
 	Util::register_thread_index(0);
 
@@ -1143,6 +1151,21 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 	if (!context.queued_bitstream_gpu)
 		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
 
+	if (progressive)
+	{
+		bufinfo.domain = BufferDomain::CachedHost;
+		bufinfo.size = encoder->encoder.get_meta_required_size();
+		if (!context.prefix_meta)
+			context.prefix_meta = device->create_buffer(bufinfo);
+		// Coarse blocks are the only writers before the first copy. Even when all
+		// bytes are assigned to them, this bounded snapshot accommodates the prefix.
+		bufinfo.size = target_bitstream_size + encoder->encoder.get_meta_required_size();
+		if (!context.prefix_payload || context.prefix_payload->get_create_info().size < bufinfo.size)
+			context.prefix_payload = device->create_buffer(bufinfo);
+		if (!context.prefix_meta || !context.prefix_payload)
+			return PYROWAVE_ERROR_OUT_OF_HOST_MEMORY;
+	}
+
 	Encoder::BitstreamBuffers bitstream_buffers = {};
 
 	bitstream_buffers.meta.buffer = context.queued_meta_gpu.get();
@@ -1168,11 +1191,28 @@ pyrowave_encoder_encode_gpu_inner(pyrowave_encoder encoder,
 		}
 	}
 
-	auto ret = encoder->encoder.encode(*cmd, views, bitstream_buffers);
+	CommandBufferHandle detail;
+	if (progressive)
+		detail = device->request_command_buffer(encoder->pyro_device->queue_type);
+	auto ret = encoder->encoder.encode(*cmd, views, bitstream_buffers, detail.get());
 	if (!ret)
 	{
 		device->submit_discard(cmd);
+		if (detail)
+			device->submit_discard(detail);
 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	}
+
+	if (progressive)
+	{
+		context.progressive_header = encoder->encoder.current_sequence_header();
+		cmd->copy_buffer(*context.prefix_meta, *context.queued_meta_gpu);
+		cmd->copy_buffer(*context.prefix_payload, 0, *context.queued_bitstream_gpu, 0,
+		                 target_bitstream_size + encoder->encoder.get_meta_required_size());
+		cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		device->submit(cmd, &context.prefix_fence);
+		cmd = std::move(detail);
 	}
 
 	if (release)
@@ -1228,7 +1268,7 @@ pyrowave_encoder_encode_gpu_with_scale(pyrowave_encoder encoder,
                                        const pyrowave_gpu_sync_operation *release,
                                        const pyrowave_gpu_buffers *buffers,
                                        const pyrowave_rate_control *rate_control,
-                                       float range_scale)
+                                       float range_scale, bool progressive = false)
 {
 	auto *device = encoder->device;
 	WrappedViewBuffers views = {};
@@ -1237,7 +1277,97 @@ pyrowave_encoder_encode_gpu_with_scale(pyrowave_encoder encoder,
 	views.range_scale = range_scale;
 	device->next_frame_context();
 	pyrowave_device_wait_semaphore(device, encoder->pyro_device->queue_type, acquire, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, rate_control);
+	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, rate_control, progressive);
+}
+
+pyrowave_result
+pyrowave_encoder_encode_gpu_progressive(pyrowave_encoder encoder, const pyrowave_gpu_sync_operation *acquire,
+                                        const pyrowave_gpu_sync_operation *release, const pyrowave_gpu_buffers *buffers,
+                                        const pyrowave_rate_control *rate_control)
+{
+	if (!encoder || !buffers || !rate_control || encoder->pyro_device->cmd)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	return pyrowave_encoder_encode_gpu_with_scale(encoder, acquire, release, buffers, rate_control,
+	                                              encoder->ycbcr_scaling_factor, true);
+}
+
+static bool copy_native_blocks(uint8_t *dst, size_t capacity, const BitstreamPacket *meta,
+                               const uint32_t *payload, size_t payload_words, size_t first, size_t end,
+                               size_t *written)
+{
+	size_t n = 0;
+	for (size_t i = first; i < end; i++)
+	{
+		const auto &block = meta[i];
+		if (!block.num_words)
+			continue;
+		if (block.offset_u32 > payload_words || block.num_words > payload_words - block.offset_u32 ||
+		    block.num_words > (capacity - n) / sizeof(uint32_t))
+			return false;
+		const size_t bytes = size_t(block.num_words) * sizeof(uint32_t);
+		memcpy(dst + n, payload + block.offset_u32, bytes);
+		n += bytes;
+	}
+	*written = n;
+	return true;
+}
+
+pyrowave_result
+pyrowave_encoder_read_prefix(pyrowave_encoder encoder, void *dst, size_t capacity,
+                             size_t *prefix_size, size_t *total_size)
+{
+	if (!encoder || !dst || !prefix_size || !total_size || capacity < sizeof(BitstreamSequenceHeader))
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	auto &ctx = encoder->contexts[encoder->context];
+	if (!ctx.prefix_fence || !ctx.prefix_fence->wait_timeout(1000000000ull))
+		return PYROWAVE_ERROR_GENERIC;
+	auto *device = encoder->device;
+	const auto *meta = static_cast<const BitstreamPacket *>(device->map_host_buffer(*ctx.prefix_meta, MEMORY_ACCESS_READ_BIT));
+	const auto *payload = static_cast<const uint32_t *>(device->map_host_buffer(*ctx.prefix_payload, MEMORY_ACCESS_READ_BIT));
+	const auto blocks = encoder->encoder.get_meta_required_size() / sizeof(*meta);
+	size_t bytes = sizeof(BitstreamSequenceHeader), active = 0;
+	for (size_t i = 0; i < blocks; i++)
+	{
+		if (meta[i].num_words > (capacity - bytes) / sizeof(uint32_t))
+			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+		bytes += size_t(meta[i].num_words) * sizeof(uint32_t);
+		active += meta[i].num_words != 0;
+	}
+	auto header = ctx.progressive_header;
+	header.total_blocks = active;
+	memcpy(dst, &header, sizeof(header));
+	size_t copied;
+	if (!copy_native_blocks(static_cast<uint8_t *>(dst) + sizeof(header), bytes - sizeof(header), meta, payload,
+	                        ctx.prefix_payload->get_create_info().size / sizeof(uint32_t),
+	                        0, encoder->encoder.prefix_blocks(), &copied))
+		return PYROWAVE_ERROR_GENERIC;
+	const size_t prefix_bytes = sizeof(header) + copied;
+	ctx.detail_bytes = bytes - prefix_bytes;
+	*prefix_size = prefix_bytes;
+	*total_size = bytes;
+	ctx.prefix_read = true;
+	return PYROWAVE_SUCCESS;
+}
+
+pyrowave_result
+pyrowave_encoder_read_detail(pyrowave_encoder encoder, void *dst, size_t capacity, size_t *written)
+{
+	if (!encoder || !dst || !written)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	auto &ctx = encoder->contexts[encoder->context];
+	if (!ctx.prefix_read || capacity < ctx.detail_bytes)
+		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+	if (!ctx.queued_fence || !ctx.queued_fence->wait_timeout(1000000000ull))
+		return PYROWAVE_ERROR_GENERIC;
+	auto *device = encoder->device;
+	const auto *meta = static_cast<const BitstreamPacket *>(device->map_host_buffer(*ctx.queued_meta, MEMORY_ACCESS_READ_BIT));
+	const auto *payload = static_cast<const uint32_t *>(device->map_host_buffer(*ctx.queued_bitstream, MEMORY_ACCESS_READ_BIT));
+	if (!copy_native_blocks(static_cast<uint8_t *>(dst), ctx.detail_bytes, meta, payload,
+	                        ctx.queued_bitstream->get_create_info().size / sizeof(uint32_t),
+	                        encoder->encoder.prefix_blocks(), encoder->encoder.get_meta_required_size() / sizeof(*meta),
+	                        written) || *written != ctx.detail_bytes)
+		return PYROWAVE_ERROR_GENERIC;
+	return PYROWAVE_SUCCESS;
 }
 
 pyrowave_result
