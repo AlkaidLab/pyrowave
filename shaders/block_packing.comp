@@ -1,4 +1,7 @@
 #version 450
+#ifdef PYROWAVE_MEASURE_BLOCKS
+#extension GL_GOOGLE_include_directive : require
+#endif
 // Copyright (c) 2025 Hans-Kristian Arntzen
 // SPDX-License-Identifier: MIT
 #extension GL_KHR_shader_subgroup_basic : require
@@ -287,6 +290,17 @@ void main()
     if (payload_total_words != 0)
         payload_total_words += HeaderSize;
 
+#ifdef PYROWAVE_MEASURE_BLOCKS
+    // The transport needs the final length before it can announce an early prefix.
+    // Use the same quantized word count as the writer, without touching its payload counter.
+    if (writes_header)
+    {
+        uint block_index = registers.block_offset_32x32 +
+            block32x32_index.y * registers.block_stride_32x32 + block32x32_index.x;
+        bitstream_meta.packets[block_index] = BitstreamPacket(0u, payload_total_words);
+    }
+    return;
+#endif
     uint global_payload_offset = 0;
     if (writes_header && payload_total_words != 0)
         global_payload_offset = atomicAdd(payload_data.bitstream_payload_counter, payload_total_words);
