@@ -1341,9 +1341,10 @@ pyrowave_encoder_read_prefix(pyrowave_encoder encoder, void *dst, size_t capacit
 	                        ctx.prefix_payload->get_create_info().size / sizeof(uint32_t),
 	                        0, encoder->encoder.prefix_blocks(), &copied))
 		return PYROWAVE_ERROR_GENERIC;
-	*prefix_size = sizeof(header) + copied;
+	const size_t prefix_bytes = sizeof(header) + copied;
+	ctx.detail_bytes = bytes - prefix_bytes;
+	*prefix_size = prefix_bytes;
 	*total_size = bytes;
-	ctx.detail_bytes = bytes - *prefix_size;
 	ctx.prefix_read = true;
 	return PYROWAVE_SUCCESS;
 }
