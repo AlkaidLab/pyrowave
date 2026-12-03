@@ -72,12 +72,15 @@ add_library(pyrowave-utils STATIC yuv4mpeg.cpp yuv4mpeg.hpp)
 target_compile_options(pyrowave-utils PRIVATE ${PYROWAVE_CXX_FLAGS})
 target_include_directories(pyrowave-utils PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
-if (PYROWAVE_UTILS)
-    set(GRANITE_FFMPEG ON CACHE BOOL "" FORCE)
-    set(GRANITE_FFMPEG_VULKAN ON CACHE BOOL "" FORCE)
-else()
-    set(GRANITE_FFMPEG OFF CACHE BOOL "" FORCE)
-    set(GRANITE_FFMPEG_VULKAN OFF CACHE BOOL "" FORCE)
+# An embedding project owns these cache entries; only a standalone build may force them.
+if (PYROWAVE_IS_TOP_LEVEL)
+    if (PYROWAVE_UTILS)
+        set(GRANITE_FFMPEG ON CACHE BOOL "" FORCE)
+        set(GRANITE_FFMPEG_VULKAN ON CACHE BOOL "" FORCE)
+    else()
+        set(GRANITE_FFMPEG OFF CACHE BOOL "" FORCE)
+        set(GRANITE_FFMPEG_VULKAN OFF CACHE BOOL "" FORCE)
+    endif()
 endif()
 
 # Granite configures its static dependencies through the global cache. Do not
